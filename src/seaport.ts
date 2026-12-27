@@ -81,8 +81,10 @@ import {
 } from "./utils/fulfill"
 import { getOrderHash, toTypedOrderComponents } from "./utils/hash"
 import {
+  getMaximumSizeForOrder,
   getSummedTokenAndIdentifierAmounts,
   isCurrencyItem,
+  isErc721Item,
 } from "./utils/item"
 import {
   areAllCurrenciesSame,
@@ -645,6 +647,39 @@ export class Seaport {
             ) ?? [])
         : []),
     ]
+
+    // Seaport moves exactly one token per ERC721 transfer, and a criteria item
+    // resolves to one identifier per fill, so an ERC721 item of amount N can
+    // only be filled one NFT per fill: each fill takes 1/N of the order. That
+    // needs partial fills and amounts, fees included, that split the order into
+    // exactly N units. Otherwise every fill through fulfillOrder, fulfillOrders
+    // or fulfillAdvancedOrder reverts. Amounts that change over time are left
+    // alone.
+    const isPartialOrder =
+      orderType === OrderType.PARTIAL_OPEN ||
+      orderType === OrderType.PARTIAL_RESTRICTED
+    let orderUnits: bigint | undefined
+    for (const { itemType, startAmount, endAmount } of [
+      ...offerItems,
+      ...considerationItemsWithFees,
+    ]) {
+      if (!isErc721Item(itemType) || startAmount !== endAmount) continue
+      if (startAmount <= 1n) continue
+
+      orderUnits ??= getMaximumSizeForOrder({
+        parameters: {
+          offer: offerItems,
+          consideration: considerationItemsWithFees,
+        },
+      } as Pick<Order, "parameters">)
+
+      if (!isPartialOrder || orderUnits !== startAmount) {
+        throw new SeaportError(
+          "INVALID_AMOUNT",
+          `ERC721 item amount ${startAmount} cannot be filled one NFT at a time: Seaport moves exactly one token per ERC721 transfer, so each fill has to take 1/${startAmount} of the order, but this order ${isPartialOrder ? "" : "does not allow partial fills and "}splits into ${orderUnits} unit(s). Set \`allowPartialFills\` and use amounts (fees included) that divide evenly by ${startAmount}, or make one order per NFT.`,
+        )
+      }
+    }
 
     const approvalActions: ApprovalAction[] = []
     // Only the balance and approval checks need the conduit's address. Seaport

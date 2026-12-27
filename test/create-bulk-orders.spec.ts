@@ -12,6 +12,7 @@ import {
 import { generatePrivateKey, privateKeyToAddress } from "viem/accounts"
 import { conduitControllerAbi } from "../src/abi"
 import { ItemType, MAX_INT, NO_CONDUIT, OrderType } from "../src/constants"
+import { SeaportError } from "../src/errors"
 import { Seaport } from "../src/seaport"
 import type {
   ApprovalAction,
@@ -566,6 +567,77 @@ describeWithFixture(
           walletAddress,
         )
       }
+    })
+  },
+)
+
+// The ERC721 amount check runs in the formatting createBulkOrders shares with
+// createOrder, so one order that fails it refuses the whole batch before any
+// approval or signature.
+describeWithFixture(
+  "As a user I want createBulkOrders to refuse a multi-NFT ERC721 order that cannot be filled one NFT at a time",
+  fixture => {
+    const collectionOffer = (
+      price: string,
+      amount: bigint,
+    ): CreateOrderInput => ({
+      startTime: 0n,
+      allowPartialFills: true,
+      offer: [{ amount: parseEther(price), token: fixture.testErc20.address }],
+      consideration: [
+        {
+          itemType: ItemType.ERC721,
+          token: fixture.testErc721.address,
+          identifiers: [],
+          amount,
+          recipient: fixture.accounts[0],
+        },
+      ],
+      fees: [{ recipient: fixture.accounts[1], basisPoints: 250 }],
+    })
+
+    beforeEach(async () => {
+      await fixture.testErc20.write.mint([
+        fixture.accounts[0],
+        parseEther("100"),
+      ])
+    })
+
+    it("refuses the batch when one order asks for 3 NFTs it cannot split into 3 units", async () => {
+      const { seaport } = fixture
+
+      const error = await seaport
+        .createBulkOrders([collectionOffer("9", 3n), collectionOffer("10", 3n)])
+        .then(
+          () => undefined,
+          (e: unknown) => e,
+        )
+      expect(error, "expected a SeaportError INVALID_AMOUNT").to.be.instanceOf(
+        SeaportError,
+      )
+      expect((error as SeaportError).code).to.eq("INVALID_AMOUNT")
+      expect((error as SeaportError).message).to.include(
+        "ERC721 item amount 3 ",
+      )
+      expect((error as SeaportError).message).to.include(
+        "splits into 1 unit(s)",
+      )
+    })
+
+    it("still signs a batch of multi-NFT offers that split into one unit per NFT", async () => {
+      const { seaport } = fixture
+
+      const orders = await (
+        await seaport.createBulkOrders([
+          collectionOffer("9", 3n),
+          collectionOffer("10", 2n),
+        ])
+      ).executeAllActions()
+      expect(orders).to.have.lengthOf(2)
+      expect(orders.map(order => order.parameters.orderType)).to.deep.eq([
+        OrderType.PARTIAL_OPEN,
+        OrderType.PARTIAL_OPEN,
+      ])
     })
   },
 )
