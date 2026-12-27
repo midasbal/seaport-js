@@ -462,6 +462,13 @@ export function fulfillStandardOrder(
 
   const considerationIncludingTips = [...consideration, ...adjustedTips]
 
+  assertOneNftPerErc721Item({
+    order,
+    orderToFill: orderWithAdjustedFills,
+    tips,
+    tipsToFill: adjustedTips,
+  })
+
   const offerCriteriaItems = offer.filter(({ itemType }) =>
     isCriteriaItem(itemType),
   )
@@ -810,6 +817,15 @@ export function fulfillAvailableOrders({
             totalSize: orderMetadata.orderStatus.totalSize,
           }),
       tips: adjustTips(orderMetadata),
+    }),
+  )
+
+  ordersMetadataWithAdjustedFills.forEach(({ order, tips }, index) =>
+    assertOneNftPerErc721Item({
+      order: sanitizedOrdersMetadata[index].order,
+      orderToFill: order,
+      tips: sanitizedOrdersMetadata[index].tips,
+      tipsToFill: tips,
     }),
   )
 
@@ -1210,6 +1226,71 @@ export function assertNoCriteriaTips(tips: ConsiderationItem[]) {
         "Pass a tip with an explicit identifier instead.",
     )
   }
+}
+
+/**
+ * Rejects a fill that would move more than one NFT from a single ERC721 item.
+ *
+ * Seaport moves exactly one token per ERC721 transfer and reverts with
+ * InvalidERC721TransferAmount otherwise, so an ERC721 item of amount N can
+ * only be filled one NFT per fill. Run on the amounts this fill would actually
+ * move (scaled to the units asked for, or to what is left of the order), so
+ * finishing the last NFT of a partly filled order still goes through. Without
+ * this, the fill reaches the balance checks and reports that the fulfiller
+ * lacks NFTs it may well hold.
+ *
+ * Amounts that change over time are left alone, since they can still be 1
+ * when the fill lands. A contract order is skipped too: its consideration
+ * amounts are maximums the contract may lower when it generates the order.
+ */
+export const assertOneNftPerErc721Item = ({
+  order,
+  orderToFill,
+  tips = [],
+  tipsToFill = [],
+}: {
+  /** The order as signed. */
+  order: Order
+  /** The order scaled to what this fill moves. */
+  orderToFill: Order
+  tips?: ConsiderationItem[]
+  tipsToFill?: ConsiderationItem[]
+}) => {
+  if (order.parameters.orderType === OrderType.CONTRACT) return
+
+  const signedItems = [
+    ...order.parameters.offer,
+    ...order.parameters.consideration,
+    ...tips,
+  ]
+  const itemsToFill = [
+    ...orderToFill.parameters.offer,
+    ...orderToFill.parameters.consideration,
+    ...tipsToFill,
+  ]
+
+  itemsToFill.forEach(({ itemType, startAmount, endAmount }, index) => {
+    if (!isErc721Item(itemType) || startAmount !== endAmount) return
+    if (startAmount === 1n) return
+
+    const nftAmount = signedItems[index].startAmount
+    const maxUnits = getMaximumSizeForOrder(order)
+    const allowsPartialFills =
+      order.parameters.orderType === OrderType.PARTIAL_OPEN ||
+      order.parameters.orderType === OrderType.PARTIAL_RESTRICTED
+
+    if (allowsPartialFills && maxUnits === nftAmount) {
+      throw new SeaportError(
+        "INVALID_UNITS",
+        `Cannot fill ${startAmount} NFTs from one ERC721 item at once: Seaport moves exactly one token per ERC721 transfer. This order splits into ${maxUnits} units of one NFT each, so fill one unit per NFT: pass \`unitsToFill: 1n\`.`,
+      )
+    }
+
+    throw new SeaportError(
+      "INVALID_UNITS",
+      `This order cannot be filled through fulfillOrder or fulfillOrders: an ERC721 item asks for ${nftAmount} NFTs and Seaport moves exactly one token per ERC721 transfer, ${allowsPartialFills ? `but the order's amounts (fees included) only divide into ${maxUnits} unit(s), so no fill can move one NFT at a time` : `but the order does not allow partial fills, so it can only be filled whole, which moves all ${nftAmount} NFTs in one ERC721 transfer`}.`,
+    )
+  })
 }
 
 /**
